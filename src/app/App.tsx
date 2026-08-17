@@ -22,6 +22,16 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
+import {
+  isSupabaseConfigured,
+  getSupabaseSession,
+  subscribeToAuthChanges,
+  signInWithEmail,
+  signUpWithEmail,
+  signOutUser,
+  loadUserState,
+  saveUserState,
+} from "../lib/supabase";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -847,6 +857,13 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => ({ ...DEFAULT_SETTINGS, ...loadJSON<Partial<AppSettings>>("ot_settings", {}) }));
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(() => loadJSON<ActiveSession | null>("ot_active", null));
   const [elapsed, setElapsed] = useState(0);
+  const [user, setUser] = useState<{ id: string; email?: string | null } | null>(null);
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
 
   useEffect(() => {
     if (!activeSession) { setElapsed(0); return; }
@@ -856,12 +873,95 @@ export default function App() {
     return () => clearInterval(id);
   }, [activeSession]);
 
-  useEffect(() => { localStorage.setItem("ot_entries", JSON.stringify(entries)); }, [entries]);
-  useEffect(() => { localStorage.setItem("ot_settings", JSON.stringify(settings)); }, [settings]);
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    getSupabaseSession().then(({ data }) => {
+      if (!active) return;
+      setUser(data.session?.user ? { id: data.session.user.id, email: data.session.user.email } : null);
+      setAuthReady(true);
+    });
+
+    const subscription = subscribeToAuthChanges((sessionUser) => {
+      if (!active) return;
+      setUser(sessionUser ? { id: sessionUser.id, email: sessionUser.email ?? undefined } : null);
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription?.unsubscribe?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user) {
+      localStorage.setItem("ot_entries", JSON.stringify(entries));
+      localStorage.setItem("ot_settings", JSON.stringify(settings));
+      return;
+    }
+
+    saveUserState(user.id, { entries, settings, activeSession }).catch(() => undefined);
+  }, [entries, settings, activeSession, user]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user) {
+      if (activeSession) localStorage.setItem("ot_active", JSON.stringify(activeSession));
+      else localStorage.removeItem("ot_active");
+      return;
+    }
+
     if (activeSession) localStorage.setItem("ot_active", JSON.stringify(activeSession));
     else localStorage.removeItem("ot_active");
-  }, [activeSession]);
+  }, [activeSession, user]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user) return;
+
+    let active = true;
+
+    loadUserState(user.id).then(({ data }) => {
+      if (!active || !data) return;
+      if (Array.isArray(data.entries)) setEntries(data.entries);
+      if (data.settings) setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
+      if (data.activeSession) setActiveSession(data.activeSession);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
+  async function handleAuthSubmit() {
+    if (!authEmail.trim() || !authPassword.trim()) {
+      setAuthError("Enter both email and password.");
+      return;
+    }
+
+    setAuthLoading(true);
+    setAuthError("");
+
+    const action = authMode === "signup" ? signUpWithEmail(authEmail.trim(), authPassword) : signInWithEmail(authEmail.trim(), authPassword);
+    const result = await action;
+
+    if (result.error) {
+      setAuthError(result.error.message || "Authentication failed.");
+    }
+
+    setAuthLoading(false);
+  }
+
+  async function handleSignOut() {
+    await signOutUser();
+    setUser(null);
+    setAuthEmail("");
+    setAuthPassword("");
+  }
 
   function startSession(normalShift: ShiftType, overtimeShift: ShiftType) {
     setActiveSession({ normalShift, overtimeShift, startTime: new Date().toISOString() });
@@ -903,6 +1003,61 @@ export default function App() {
     { id: "settings",  label: "Settings",  shortLabel: "Config",  Icon: Settings },
   ];
 
+  if (isSupabaseConfigured && !user && authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background px-4">
+        <div className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-lg">
+          <div className="mb-6">
+            <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground">Overtime tracker</p>
+            <h1 className="mt-2 text-2xl font-semibold text-foreground">{authMode === "signin" ? "Welcome back" : "Create account"}</h1>
+          </div>
+
+          <div className="space-y-4">
+            <div>
+              <label className="mb-1.5 block text-xs text-muted-foreground">Email</label>
+              <input
+                type="email"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                className={inputCls}
+                placeholder="you@example.com"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs text-muted-foreground">Password</label>
+              <input
+                type="password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                className={inputCls}
+                placeholder="••••••••"
+              />
+            </div>
+
+            {authError && <p className="text-xs text-red-400">{authError}</p>}
+
+            <button
+              onClick={handleAuthSubmit}
+              disabled={authLoading}
+              className="w-full rounded-lg bg-primary px-3 py-3 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+            >
+              {authLoading ? "Please wait..." : authMode === "signin" ? "Sign in" : "Create account"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAuthMode((prev) => (prev === "signin" ? "signup" : "signin"))}
+              className="w-full text-center text-sm text-muted-foreground hover:text-foreground"
+            >
+              {authMode === "signin" ? "Need an account? Sign up" : "Already have an account? Sign in"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen bg-background text-foreground overflow-hidden">
       {/* Desktop sidebar */}
@@ -913,6 +1068,16 @@ export default function App() {
           </div>
           <span className="text-base font-semibold text-foreground tracking-wide" style={DISPLAY}>OT Tracker</span>
         </div>
+
+        {isSupabaseConfigured && user && (
+          <div className="mx-3 mb-4 rounded border border-border bg-background/60 p-2">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground">Signed in</p>
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <span className="truncate text-xs text-foreground">{user.email || "Account"}</span>
+              <button onClick={handleSignOut} className="text-[10px] text-primary hover:underline">Sign out</button>
+            </div>
+          </div>
+        )}
 
         {activeSession && (
           <div className="mx-3 mb-4 px-2.5 py-2 rounded bg-primary/10 border border-primary/20">
